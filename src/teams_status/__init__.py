@@ -6,14 +6,17 @@ import threading
 import os
 from datetime import datetime
 from typing import Any, Dict, Optional
+from pathlib import Path
 import requests
 import msal
 
 # === 1. CONFIGURATION ===
 TENANT_ID = os.getenv("TENANT_ID")
 CLIENT_ID = os.getenv("CLIENT_ID")
-PORT = int(os.getenv("PORT", "5013"))
-REDIRECT_URI = f"http://localhost:{PORT}/callback"
+# Use PORT=0 to let OS assign a random ephemeral port
+# You can still override with PORT env var if needed
+PORT = int(os.getenv("PORT", "0"))
+# REDIRECT_URI will be constructed dynamically after server starts
 # Scopes for API access (used in token acquisition)
 SCOPES = ["Presence.Read"]
 # Auth URL scopes - include offline_access to get refresh tokens
@@ -22,11 +25,16 @@ AUTH_SCOPES = ["offline_access", "Presence.Read"]
 # The refresh token can be used to obtain new access tokens and is long-lived (~180 days).
 # Token lifetimes are server-side controlled and cannot be extended from the client.
 
+# Path to static files
+STATIC_DIR = Path(__file__).parent / "static"
+
 # shared mutable container for the authorization token result so the
 # request handler (running in the server thread) can set it.
 token_result: Dict[str, Optional[Dict[str, Any]]] = {"value": None}
 # event to signal when a token_result is available (avoid busy-wait)
 token_event = threading.Event()
+# Container for server info (port and redirect_uri) set at runtime
+server_info: Dict[str, Any] = {"port": None, "redirect_uri": None}
 
 # allow immediate reuse of the port (helps during iterative development)
 socketserver.TCPServer.allow_reuse_address = True
@@ -96,6 +104,17 @@ def print_token_expiration(token):
             )
 
 
+def load_html_file(filename: str) -> bytes:
+    """Load an HTML file from the static directory."""
+    file_path = STATIC_DIR / filename
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            return f.read().encode("utf-8")
+    except FileNotFoundError:
+        # Fallback to simple message if file not found
+        return f"<html><body><h1>File not found: {filename}</h1></body></html>".encode("utf-8")
+
+
 class OAuthHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         params = urllib.parse.urlparse(self.path)
@@ -113,8 +132,10 @@ class OAuthHandler(http.server.SimpleHTTPRequestHandler):
                     token_cache=cache,
                 )
 
+                # Use the redirect_uri from server_info
+                redirect_uri = server_info["redirect_uri"]
                 token = app.acquire_token_by_authorization_code(
-                    code, scopes=SCOPES, redirect_uri=REDIRECT_URI
+                    code, scopes=SCOPES, redirect_uri=redirect_uri
                 )
 
                 token_result["value"] = token
@@ -126,14 +147,18 @@ class OAuthHandler(http.server.SimpleHTTPRequestHandler):
                 token_event.set()
 
                 self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(
-                    b"You can close this tab now. Authentication complete."
-                )
+                # Load and send success HTML
+                html_response = load_html_file("success.html")
+                self.wfile.write(html_response)
             else:
                 self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(b"Auth code missing.")
+                # Load and send error HTML
+                error_html = load_html_file("error.html")
+                self.wfile.write(error_html)
         else:
             self.send_response(404)
             self.end_headers()
@@ -189,6 +214,11 @@ def main():
     def start_server():
         try:
             with socketserver.TCPServer(("", PORT), OAuthHandler) as httpd:
+                # Capture the actual port assigned by the OS
+                actual_port = httpd.server_address[1]
+                server_info["port"] = actual_port
+                server_info["redirect_uri"] = f"http://localhost:{actual_port}/callback"
+                print(f"🌐 OAuth server listening on port {actual_port}")
                 httpd.handle_request()
         except OSError as e:
             # port already in use or other bind error; surface a helpful message
@@ -200,6 +230,20 @@ def main():
     server_thread = threading.Thread(target=start_server, daemon=True)
     server_thread.start()
 
+    # Wait for server to start and capture the port
+    import time
+    max_wait = 5  # seconds
+    waited = 0
+    while server_info["redirect_uri"] is None and waited < max_wait:
+        time.sleep(0.1)
+        waited += 0.1
+    
+    if server_info["redirect_uri"] is None:
+        print("❌ Failed to start OAuth server")
+        return
+    
+    redirect_uri = server_info["redirect_uri"]
+
     # Build auth URL & open browser - URL-encode the scopes properly
     # Use AUTH_SCOPES which includes offline_access to request refresh tokens
     # Add prompt=consent to force re-authentication and potentially get longer-lived tokens
@@ -207,7 +251,7 @@ def main():
         f"https://login.microsoftonline.com/{TENANT_ID}/oauth2/v2.0/authorize"
         f"?client_id={CLIENT_ID}"
         f"&response_type=code"
-        f"&redirect_uri={urllib.parse.quote(REDIRECT_URI)}"
+        f"&redirect_uri={urllib.parse.quote(redirect_uri)}"
         f"&response_mode=query"
         f"&scope={urllib.parse.quote(' '.join(AUTH_SCOPES))}"
         f"&prompt=consent"
